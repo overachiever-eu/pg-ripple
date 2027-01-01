@@ -9,6 +9,10 @@ Versions correspond to the milestones in [ROADMAP.md](ROADMAP.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- Bulk loads (`load_ntriples_into_graph` and other COPY-style loaders) now raise `TOTAL_DELTA_ROWS` when promotion copies `vp_rare` rows into HTAP delta tables. The merge worker recounts actual delta backlog when the counter reads 0, and a commit-time latch wake lets those rows merge without waiting for a later single-triple insert.
+
 ---
 
 ## [0.136.0] — 2026-08-30 — External audit readiness and hardened candidate

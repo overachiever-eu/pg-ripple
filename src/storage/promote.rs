@@ -82,6 +82,10 @@ fn promote_predicate_impl(p_id: i64) {
     // vp_rare to the dedicated delta table in a single CTE — eliminates the
     // window between SELECT and DELETE where concurrent inserts could be orphaned.
     crate::error::fault_injection::hit("predicate_promotion_copy");
+    let delta_before: i64 =
+        Spi::get_one_with_args::<i64>(&format!("SELECT count(*)::bigint FROM {delta}"), &[])
+            .unwrap_or(None)
+            .unwrap_or(0);
     Spi::run_with_args(
         &format!(
             "WITH moved AS ( \
@@ -95,6 +99,14 @@ fn promote_predicate_impl(p_id: i64) {
         &[DatumWithOid::from(p_id)],
     )
     .unwrap_or_else(|e| pgrx::error!("predicate promotion atomic CTE SPI error: {e}"));
+    // Bulk loads insert new predicates into vp_rare, then promotion copies
+    // those rows into the dedicated delta table.  Count the rows that landed
+    // in delta so TOTAL_DELTA_ROWS tracks the unmerged backlog.
+    let delta_after: i64 =
+        Spi::get_one_with_args::<i64>(&format!("SELECT count(*)::bigint FROM {delta}"), &[])
+            .unwrap_or(None)
+            .unwrap_or(0);
+    crate::shmem::note_delta_write(p_id, delta_after.saturating_sub(delta_before));
 
     // Restore accurate triple_count in the predicate catalog after promotion.
     // Before this update, triple_count reflects vp_rare inserts; after the atomic

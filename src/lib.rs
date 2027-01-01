@@ -547,12 +547,26 @@ unsafe extern "C-unwind" fn xact_callback_c(
         crate::dictionary::clear_caches();
         // Also clear any pending journal entries — they must not fire after rollback.
         crate::storage::mutation_journal::clear();
+        let _ = crate::shmem::take_delta_write_flag();
     } else if event == pgrx::pg_sys::XactEvent::XACT_EVENT_COMMIT
         || event == pgrx::pg_sys::XactEvent::XACT_EVENT_PARALLEL_COMMIT
     {
         // Transaction committed successfully: dictionary rows are durable, so
         // the shmem entries are correct — just clear the tracking list.
         crate::dictionary::commit_cleanup();
+        // Wake the merge worker after the writer commits so it can see the
+        // new delta rows.  ExecutorEnd runs before commit, and a merge cycle
+        // that races the writer can recount the counter back to 0, so the
+        // commit poke keys off this backend's delta-write flag.
+        if crate::shmem::take_delta_write_flag() {
+            let threshold = crate::LATCH_TRIGGER_THRESHOLD.get() as i64;
+            let delta_rows = crate::shmem::TOTAL_DELTA_ROWS
+                .get()
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if delta_rows >= threshold || delta_rows == 0 {
+                crate::shmem::poke_merge_worker();
+            }
+        }
     }
     // Note: we do NOT call flush() here for XACT_EVENT_PRE_COMMIT (event 5)
     // because SPI is not safely callable from within a PostgreSQL xact callback

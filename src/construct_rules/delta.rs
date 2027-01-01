@@ -247,12 +247,38 @@ pub(super) fn remap_cols(sql: &str, variables: &[String]) -> String {
     result
 }
 
+/// Count rows currently in a predicate's HTAP delta table.
+///
+/// Returns 0 when the predicate has no dedicated delta table yet.
+pub(super) fn delta_row_count(pred_id: i64) -> i64 {
+    if pred_id == 0 {
+        return 0;
+    }
+    let exists: bool = Spi::get_one_with_args::<bool>(
+        "SELECT EXISTS(SELECT 1 FROM _pg_ripple.predicates \
+          WHERE id = $1 AND table_oid IS NOT NULL)",
+        &[DatumWithOid::from(pred_id)],
+    )
+    .unwrap_or(Some(false))
+    .unwrap_or(false);
+    if !exists {
+        return 0;
+    }
+    Spi::get_one_with_args::<i64>(
+        &format!("SELECT count(*)::bigint FROM _pg_ripple.vp_{pred_id}_delta"),
+        &[],
+    )
+    .unwrap_or(Some(0))
+    .unwrap_or(0)
+}
+
 pub(super) fn run_full_recompute(
     rule_name: &str,
     insert_sqls: &[(i64, Option<String>, String)],
     _target_graph_id: i64,
 ) -> i64 {
-    for (_pred_id, plain_insert, prov_sql) in insert_sqls {
+    for (pred_id, plain_insert, prov_sql) in insert_sqls {
+        let delta_before = delta_row_count(*pred_id);
         if let Some(plain) = plain_insert {
             // vp_rare step 1: plain INSERT (no rule_name param).
             Spi::run(plain)
@@ -261,6 +287,10 @@ pub(super) fn run_full_recompute(
         // Step 2 (or combined for promoted VP): provenance SQL with $1 = rule_name.
         Spi::run_with_args(prov_sql, &[DatumWithOid::from(rule_name)])
             .unwrap_or_else(|e| pgrx::warning!("run_full_recompute prov: {e}"));
+        if *pred_id != 0 {
+            let added = delta_row_count(*pred_id).saturating_sub(delta_before);
+            crate::shmem::note_delta_write(*pred_id, added);
+        }
     }
 
     // Return exact count of provenance rows for this rule.
