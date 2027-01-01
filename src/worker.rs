@@ -194,6 +194,7 @@ pub extern "C-unwind" fn pg_ripple_merge_worker_main(arg: pg_sys::Datum) {
         crate::shmem::MERGE_WORKER_PID
             .get()
             .store(my_pid, Ordering::Release);
+        crate::shmem::register_merge_worker_latch();
     }
 
     // Connect to SPI in the target database.
@@ -243,7 +244,6 @@ pub extern "C-unwind" fn pg_ripple_merge_worker_main(arg: pg_sys::Datum) {
     }
 
     // Main loop: wait for latch or timeout, then run a merge cycle.
-    let interval_secs = get_merge_interval();
     let mut consecutive_errors: u32 = 0;
     // MERGE-HBEAT-01 (v0.82.0): track last heartbeat time.
     let mut last_heartbeat = Instant::now()
@@ -251,11 +251,12 @@ pub extern "C-unwind" fn pg_ripple_merge_worker_main(arg: pg_sys::Datum) {
         .unwrap_or(Instant::now());
     // MERGE-PRED-01 (v0.82.0): predicate ID cache.
     let mut pred_cache = PredicateCache::new();
-    while BackgroundWorker::wait_latch(Some(Duration::from_secs(interval_secs))) {
+    while BackgroundWorker::wait_latch(Some(Duration::from_secs(get_merge_interval()))) {
         crate::error::fault_injection::hit("background_worker_checkpoint");
         let sighup = BackgroundWorker::sighup_received();
         if sighup {
             // SIGHUP: reload configuration.  The GUC system handles this.
+            // Latch wakes from poke_merge_worker() do not set this flag.
             pgrx::log!(
                 "pg_ripple merge worker {worker_idx}: SIGHUP received — configuration reloaded"
             );
@@ -291,9 +292,11 @@ pub extern "C-unwind" fn pg_ripple_merge_worker_main(arg: pg_sys::Datum) {
         // not UnwindSafe, but it is safe to continue using it after a panic (the cache is
         // just a TTL-bounded Vec; at worst, a mid-refresh panic leaves it empty and it will
         // be refreshed on the next cycle).
+        let mut merged_any = false;
         let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             BackgroundWorker::transaction(std::panic::AssertUnwindSafe(|| {
-                run_merge_cycle_for_worker_cached(worker_idx, n_workers, &mut pred_cache);
+                merged_any =
+                    run_merge_cycle_for_worker_cached(worker_idx, n_workers, &mut pred_cache);
             }));
             // Only worker 0 runs validation, embedding queue drain, and housekeeping.
             if worker_idx == 0 {
@@ -344,6 +347,7 @@ pub extern "C-unwind" fn pg_ripple_merge_worker_main(arg: pg_sys::Datum) {
             // wait; each subsequent error doubles again until the cap is reached.
             // This reduces log noise from transient errors while preserving fast
             // recovery when the failure is short-lived.
+            let interval_secs = get_merge_interval();
             let max_backoff = crate::MERGE_MAX_BACKOFF_SECS.get().max(10) as u64;
             let backoff_secs = if consecutive_errors > 0 {
                 let exp = consecutive_errors.saturating_sub(1).min(8);
@@ -367,12 +371,20 @@ pub extern "C-unwind" fn pg_ripple_merge_worker_main(arg: pg_sys::Datum) {
 
         // Merge succeeded — reset error counter.
         consecutive_errors = 0;
+        crate::shmem::record_merge_cycle();
+
+        // Safety backoff: a cycle that merged nothing waits the normal naptime
+        // even if ExecutorEnd set the latch during the cycle.
+        if !merged_any && !crate::worker_cycle::wait_naptime_ignoring_latch(get_merge_interval()) {
+            break;
+        }
     }
 
     BackgroundWorker::transaction(|| update_worker_status(worker_idx, "stopped", None));
     // Worker is terminating.  Only worker 0 clears the shared PID.
     crate::error::fault_injection::hit("background_worker_exit");
     if worker_idx == 0 {
+        crate::shmem::clear_merge_worker_latch();
         crate::shmem::MERGE_WORKER_PID
             .get()
             .store(0, Ordering::Release);
@@ -486,15 +498,15 @@ fn run_merge_cycle_for_worker_cached(
     worker_idx: u32,
     n_workers: u32,
     pred_cache: &mut PredicateCache,
-) {
+) -> bool {
     // Refresh cache if needed (inside SPI transaction).
     // Returns None when the extension is not installed yet — skip silently
     // without error or backoff (issue #76, Bug 3).
     let cached_ids = match pred_cache.get_or_refresh() {
         Some(ids) => ids.to_vec(),
-        None => return,
+        None => return false,
     };
-    run_merge_cycle_for_worker_with_ids(worker_idx, n_workers, cached_ids);
+    run_merge_cycle_for_worker_with_ids(worker_idx, n_workers, cached_ids)
 }
 
 /// Run one merge cycle for the given worker in a parallel pool (v0.42.0).
@@ -502,9 +514,13 @@ fn run_merge_cycle_for_worker_cached(
 /// `worker_idx`: zero-based index of this worker.
 /// `n_workers`: total number of workers in the pool.
 /// `all_htap_ids`: pre-fetched list of all HTAP predicate IDs (from cache).
-fn run_merge_cycle_for_worker_with_ids(worker_idx: u32, n_workers: u32, all_htap_ids: Vec<i64>) {
+fn run_merge_cycle_for_worker_with_ids(
+    worker_idx: u32,
+    n_workers: u32,
+    all_htap_ids: Vec<i64>,
+) -> bool {
     // Delegate to the original function but use the provided predicate list.
-    run_merge_cycle_for_worker_inner(worker_idx, n_workers, all_htap_ids);
+    run_merge_cycle_for_worker_inner(worker_idx, n_workers, all_htap_ids)
 }
 
 /// Run one async validation batch inside an open SPI transaction.
@@ -563,11 +579,15 @@ impl Drop for MergeFenceGuard {
 ///
 /// Internal implementation that accepts a pre-built predicate ID list.
 /// Called via `run_merge_cycle_for_worker_with_ids` which provides the cached list.
-fn run_merge_cycle_for_worker_inner(worker_idx: u32, n_workers: u32, pred_ids_all: Vec<i64>) {
+fn run_merge_cycle_for_worker_inner(
+    worker_idx: u32,
+    n_workers: u32,
+    pred_ids_all: Vec<i64>,
+) -> bool {
     // Check whether any deltas need merging.
     if crate::shmem::delta_is_empty() {
         // Nothing to merge.
-        return;
+        return false;
     }
 
     // v0.58.0: Citus merge fence — when Citus sharding is enabled and a fence
@@ -591,7 +611,7 @@ fn run_merge_cycle_for_worker_inner(worker_idx: u32, n_workers: u32, pred_ids_al
             pgrx::log!(
                 "pg_ripple merge worker {worker_idx}: fence lock held by rebalancer, skipping cycle"
             );
-            return;
+            return false;
         }
         // Emit merge_start NOTIFY for observability.
         let payload = format!("{{\"worker\":{worker_idx},\"pid\":{}}}", std::process::id());
@@ -726,9 +746,6 @@ fn run_merge_cycle_for_worker_inner(worker_idx: u32, n_workers: u32, pred_ids_al
         // Promote any rare predicates that crossed the threshold.
         crate::storage::promote_rare_predicates();
 
-        // Reset shmem delta counter.
-        crate::shmem::reset_delta_count();
-
         pgrx::log!("pg_ripple merge worker: merge cycle complete");
 
         // merge_end NOTIFY and fence lock release are handled automatically
@@ -744,9 +761,15 @@ fn run_merge_cycle_for_worker_inner(worker_idx: u32, n_workers: u32, pred_ids_al
         drain_embedding_queue();
     }
 
+    // Reconcile the shared counter with rows actually waiting.  Inserts bump
+    // TOTAL_DELTA_ROWS, but deletes and partial merges previously left it high,
+    // so ExecutorEnd kept poking the worker even when nothing could merge.
+    crate::worker_cycle::reconcile_delta_counter();
+
     // A-3: clear backend-local LRU cache at end of merge transaction to prevent
     // stale IDs from being used if dictionary rows are rewritten by a future migration.
     crate::dictionary::clear_caches();
+    merged_any
 }
 
 // ─── v0.28.0: Embedding queue drain ──────────────────────────────────────────

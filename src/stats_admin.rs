@@ -356,6 +356,10 @@ mod pg_ripple {
         );
         obj.insert("merge_worker_pid".to_string(), serde_json::json!(merge_pid));
         obj.insert(
+            "merge_cycle_count".to_string(),
+            serde_json::json!(crate::shmem::merge_cycle_count()),
+        );
+        obj.insert(
             "live_statistics_enabled".to_string(),
             serde_json::json!(use_live_stats),
         );

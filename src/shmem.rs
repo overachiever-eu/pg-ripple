@@ -5,6 +5,8 @@
 //! | Name | Type | Purpose |
 //! |------|------|---------|
 //! | `MERGE_WORKER_PID` | `PgAtomic<AtomicI32>` | PID of the merge background worker |
+//! | `MERGE_WORKER_LATCH` | `PgAtomic<AtomicU64>` | Pointer to worker 0's PGPROC latch |
+//! | `MERGE_CYCLE_COUNT` | `PgAtomic<AtomicI64>` | Completed merge-worker cycles |
 //! | `LAYOUT_VERSION` | `PgAtomic<AtomicU32>` | Slot-versioning magic for safe upgrades |
 //! | `TOTAL_DELTA_ROWS` | `PgAtomic<AtomicI64>` | Running count of unmerged delta rows |
 //! | `DELTA_BLOOM` | `PgLwLock<[u64; 16]>` | 1024-bit bloom filter: which predicates have delta rows |
@@ -43,6 +45,7 @@
 
 use pgrx::prelude::*;
 use pgrx::{PgAtomic, PgLwLock, pg_shmem_init};
+use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 // ─── Encode cache types (v0.22.0: 4-way set-associative) ───────────────────────
@@ -89,6 +92,20 @@ pub static LAYOUT_VERSION: PgAtomic<AtomicU32> =
 pub static MERGE_WORKER_PID: PgAtomic<AtomicI32> =
     // SAFETY: unique C-string name; PgAtomic is a pgrx-managed shared-memory slot.
     unsafe { PgAtomic::new(c"pg_ripple_merge_pid") };
+
+/// Pointer to merge worker 0's `PGPROC` latch, stored as `u64` (0 when unset).
+///
+/// The latch lives in shared memory (`ProcGlobal->allProcs`), so the pointer
+/// is valid in every backend.  Backends wake the worker with `SetLatch`
+/// instead of `SIGHUP`.
+pub static MERGE_WORKER_LATCH: PgAtomic<AtomicU64> =
+    // SAFETY: unique C-string name; PgAtomic is a pgrx-managed shared-memory slot.
+    unsafe { PgAtomic::new(c"pg_ripple_merge_latch") };
+
+/// Number of merge-worker cycles completed since postmaster start.
+pub static MERGE_CYCLE_COUNT: PgAtomic<AtomicI64> =
+    // SAFETY: unique C-string name; PgAtomic is a pgrx-managed shared-memory slot.
+    unsafe { PgAtomic::new(c"pg_ripple_merge_cycles") };
 
 // ─── Delta row tracker (bloom-filter substitute) ──────────────────────────────
 
@@ -164,6 +181,8 @@ pub fn init() {
     // SAFETY: called from _PG_init in postmaster context only.
     pg_shmem_init!(LAYOUT_VERSION = AtomicU32::new(SHMEM_MAGIC));
     pg_shmem_init!(MERGE_WORKER_PID = AtomicI32::new(0));
+    pg_shmem_init!(MERGE_WORKER_LATCH = AtomicU64::new(0));
+    pg_shmem_init!(MERGE_CYCLE_COUNT = AtomicI64::new(0));
     pg_shmem_init!(TOTAL_DELTA_ROWS = AtomicI64::new(0));
 
     // v0.6.0: Bloom filter.
@@ -222,41 +241,138 @@ pub fn init() {
     }
 }
 
-/// Signal the merge worker to wake up and run a merge cycle immediately.
+/// Publish worker 0's latch so backends can wake it with `SetLatch`.
+///
+/// Called from the merge worker after `MyProc` is attached.
+pub fn register_merge_worker_latch() {
+    if !SHMEM_READY.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: `MyLatch` points at this process's PGPROC latch in shared memory
+    // for the lifetime of the worker.  Storing the pointer lets other backends
+    // call `SetLatch` on it.
+    let latch = unsafe { pg_sys::MyLatch };
+    MERGE_WORKER_LATCH
+        .get()
+        .store(latch as usize as u64, Ordering::Release);
+}
+
+/// Clear the published latch pointer when worker 0 exits.
+pub fn clear_merge_worker_latch() {
+    if !SHMEM_READY.load(Ordering::Acquire) {
+        return;
+    }
+    MERGE_WORKER_LATCH.get().store(0, Ordering::Release);
+}
+
+/// True when the current process is a background worker owned by pg_ripple.
+fn caller_is_pg_ripple_bgworker() -> bool {
+    // SAFETY: `MyBackendType` and `MyBgworkerEntry` are PostgreSQL globals set
+    // during backend/worker startup and remain valid for the process lifetime.
+    unsafe {
+        if pg_sys::MyBackendType != pg_sys::BackendType::B_BG_WORKER {
+            return false;
+        }
+        let entry = pg_sys::MyBgworkerEntry;
+        if entry.is_null() {
+            return false;
+        }
+        let name = CStr::from_ptr((*entry).bgw_name.as_ptr());
+        name.to_bytes().starts_with(b"pg_ripple")
+    }
+}
+
+/// Wake the merge worker so it can run a merge cycle immediately.
+///
+/// Uses `SetLatch` on the worker's PGPROC latch.  Never signals when called
+/// from the merge worker itself or from any other pg_ripple background worker:
+/// those processes run SQL whose `ExecutorEnd` hook would otherwise wake the
+/// worker in a tight loop.  `SIGHUP` is reserved for real configuration
+/// reloads.
 ///
 /// No-op if shmem is not initialised or the merge worker is not running.
 pub fn poke_merge_worker() {
     if !SHMEM_READY.load(Ordering::Acquire) {
         return;
     }
-    let pid = MERGE_WORKER_PID.get().load(Ordering::Relaxed);
-    if pid == 0 {
+    if caller_is_pg_ripple_bgworker() {
         return;
     }
-    #[cfg(unix)]
-    // SAFETY: pid is a process ID from shared memory; we send SIGHUP to
-    // wake the merge worker from its WaitLatch call.  The worker installs
-    // a SIGHUP handler that only sets an atomic flag — safe to deliver.
+    // SAFETY: `MyProcPid` is a stable PostgreSQL global for this backend.
+    let my_pid = unsafe { pg_sys::MyProcPid };
+    let pid = MERGE_WORKER_PID.get().load(Ordering::Acquire);
+    if pid == 0 || pid == my_pid {
+        return;
+    }
+    let latch = MERGE_WORKER_LATCH.get().load(Ordering::Acquire);
+    if latch == 0 {
+        return;
+    }
+    // SAFETY: `latch` was published by merge worker 0 from `MyLatch`, which
+    // addresses a `Latch` in shared memory.  `SetLatch` is the documented way
+    // to wake a backend waiting on that latch and is safe to call from any
+    // backend while the worker is alive.  A stale pointer after worker exit is
+    // avoided by clearing the slot before the PID is cleared.
     unsafe {
-        let _ = libc::kill(pid as libc::pid_t, libc::SIGHUP);
+        pg_sys::SetLatch(latch as usize as *mut pg_sys::Latch);
     }
 }
 
 /// Record that `n` rows were inserted into delta tables this batch.
 /// No-op when shmem is not initialised.
 pub fn record_delta_inserts(n: i64) {
-    if !SHMEM_READY.load(Ordering::Acquire) {
+    if !SHMEM_READY.load(Ordering::Acquire) || n <= 0 {
         return;
     }
     TOTAL_DELTA_ROWS.get().fetch_add(n, Ordering::Relaxed);
 }
 
+/// Record that `n` rows were deleted from delta tables.
+/// Saturates at zero so the counter cannot go negative.
+pub fn record_delta_deletes(n: i64) {
+    if !SHMEM_READY.load(Ordering::Acquire) || n <= 0 {
+        return;
+    }
+    let counter = TOTAL_DELTA_ROWS.get();
+    loop {
+        let current = counter.load(Ordering::Relaxed);
+        let next = current.saturating_sub(n).max(0);
+        if counter
+            .compare_exchange(current, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
 /// Reset the delta row counter to zero after a successful merge.
 pub fn reset_delta_count() {
+    set_delta_count(0);
+}
+
+/// Store the number of rows currently waiting in delta tables.
+pub fn set_delta_count(n: i64) {
     if !SHMEM_READY.load(Ordering::Acquire) {
         return;
     }
-    TOTAL_DELTA_ROWS.get().store(0, Ordering::Relaxed);
+    TOTAL_DELTA_ROWS.get().store(n.max(0), Ordering::Relaxed);
+}
+
+/// Increment the completed merge-cycle counter.
+pub fn record_merge_cycle() {
+    if !SHMEM_READY.load(Ordering::Acquire) {
+        return;
+    }
+    MERGE_CYCLE_COUNT.get().fetch_add(1, Ordering::Relaxed);
+}
+
+/// Completed merge-worker cycles since postmaster start.
+pub fn merge_cycle_count() -> i64 {
+    if !SHMEM_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    MERGE_CYCLE_COUNT.get().load(Ordering::Relaxed)
 }
 
 /// Returns true when there are no unmerged rows in any delta table.

@@ -57,6 +57,7 @@ mod tenant;
 mod views;
 mod views_api;
 mod worker;
+mod worker_cycle;
 // v0.58.0 modules
 mod citus;
 mod prov;

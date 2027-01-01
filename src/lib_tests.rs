@@ -249,6 +249,18 @@ mod tests {
         assert_eq!(rows.len(), 1, "DISTINCT ?o must collapse duplicates");
     }
 
+    /// Merge-worker stats expose a cycle counter used by the latch regression.
+    #[pg_test]
+    fn pg_test_merge_cycle_count_in_stats() {
+        let stats = Spi::get_one::<pgrx::JsonB>("SELECT pg_ripple.stats()")
+            .expect("stats")
+            .expect("stats jsonb");
+        assert!(
+            stats.0.get("merge_cycle_count").is_some(),
+            "stats() must include merge_cycle_count"
+        );
+    }
+
     /// FILTER with a bound IRI constant must restrict results correctly.
     #[pg_test]
     fn pg_test_sparql_filter_bound() {
