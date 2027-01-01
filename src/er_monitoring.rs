@@ -140,6 +140,16 @@ pub fn er_monitoring_prune() {
     let days = crate::gucs::storage::ER_MONITORING_RETENTION_DAYS.get();
     let interval = format!("{days} days");
 
+    // SPI DELETE against a missing table raises ERROR rather than returning
+    // Err, so skip prune until enable_er_monitoring() has created the tables.
+    let present: bool =
+        Spi::get_one::<bool>("SELECT to_regclass('_pg_ripple.er_unresolved_entities') IS NOT NULL")
+            .unwrap_or(None)
+            .unwrap_or(false);
+    if !present {
+        return;
+    }
+
     // er_unresolved_entities uses checked_at
     Spi::run_with_args(
         "DELETE FROM _pg_ripple.er_unresolved_entities \

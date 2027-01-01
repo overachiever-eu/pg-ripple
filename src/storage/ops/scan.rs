@@ -856,6 +856,7 @@ pub(crate) fn delete_triple_by_ids(s_id: i64, p_id: i64, o_id: i64, g_id: i64) -
 
         if d > 0 {
             deleted += d;
+            crate::shmem::record_delta_deletes(d);
         } else {
             // Add tombstone to suppress from main.
             crate::error::fault_injection::hit("tombstone_application");

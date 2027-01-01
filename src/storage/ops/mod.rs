@@ -486,6 +486,7 @@ pub fn delete_triple(s: &str, p: &str, o: &str, g: i64) -> i64 {
 
         if d > 0 {
             deleted += d;
+            crate::shmem::record_delta_deletes(d);
         } else {
             // 2. Not in delta — add a tombstone to suppress it from main.
             crate::error::fault_injection::hit("tombstone_application");
