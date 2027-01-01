@@ -372,7 +372,8 @@ pub(crate) fn on_graph_write(graph_iri: &str) {
         };
 
         let mut ok = true;
-        for (_pred_id, plain_insert, prov_sql) in &insert_sqls {
+        for (pred_id, plain_insert, prov_sql) in &insert_sqls {
+            let delta_before = delta::delta_row_count(*pred_id);
             if let Some(plain) = plain_insert
                 && let Err(e) = Spi::run(plain)
             {
@@ -385,6 +386,10 @@ pub(crate) fn on_graph_write(graph_iri: &str) {
                 delta::record_run_failure(&rule_name, &e.to_string());
                 ok = false;
                 break;
+            }
+            if *pred_id != 0 {
+                let added = delta::delta_row_count(*pred_id).saturating_sub(delta_before);
+                crate::shmem::note_delta_write(*pred_id, added);
             }
         }
 

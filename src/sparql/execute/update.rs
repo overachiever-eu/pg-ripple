@@ -586,6 +586,7 @@ fn execute_add_by_ids(src_g_id: i64, dst_g_id: i64) -> Result<i64, String> {
                     &[DatumWithOid::from(*pred_id), DatumWithOid::from(n)],
                 )
                 .unwrap_or_else(|e| pgrx::error!("ADD triple_count update SPI error: {e}"));
+                crate::shmem::note_delta_write(*pred_id, n);
             }
             total += n;
         } else {

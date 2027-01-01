@@ -670,6 +670,10 @@ pub fn add_rule_to_set(rule_set_name: &str, rule_text: &str) -> Result<i64, Stri
 
         // Compile and execute the seed pass.
         let target = format!("_pg_ripple.vp_{pred_id}_delta");
+        let delta_before: i64 =
+            Spi::get_one::<i64>(&format!("SELECT count(*)::bigint FROM {target}"))
+                .unwrap_or(None)
+                .unwrap_or(0);
         match compile_single_rule_to(new_rule, &target) {
             Ok(sql) => {
                 if let Err(e) = Spi::run_with_args(&sql, &[]) {
@@ -678,6 +682,11 @@ pub fn add_rule_to_set(rule_set_name: &str, rule_text: &str) -> Result<i64, Stri
             }
             Err(e) => pgrx::warning!("add_rule: rule compile error: {e}"),
         }
+        let delta_after: i64 =
+            Spi::get_one::<i64>(&format!("SELECT count(*)::bigint FROM {target}"))
+                .unwrap_or(None)
+                .unwrap_or(0);
+        crate::shmem::note_delta_write(pred_id, delta_after.saturating_sub(delta_before));
     }
 
     Ok(new_rule_id)

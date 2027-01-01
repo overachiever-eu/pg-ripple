@@ -237,6 +237,15 @@ pub fn prune_expired_snapshots() {
     if crate::gucs::storage::SNAPSHOT_RETENTION_DAYS.get() == 0 {
         return;
     }
+    // The merge worker starts with the postmaster, before CREATE EXTENSION.
+    // Skip pruning until the catalog table exists.
+    let present: bool =
+        Spi::get_one::<bool>("SELECT to_regclass('_pg_ripple.graph_snapshots') IS NOT NULL")
+            .unwrap_or(None)
+            .unwrap_or(false);
+    if !present {
+        return;
+    }
     Spi::run_with_args(
         "DELETE FROM _pg_ripple.graph_snapshots \
          WHERE expires_at IS NOT NULL AND expires_at <= now()",

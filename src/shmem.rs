@@ -45,8 +45,14 @@
 
 use pgrx::prelude::*;
 use pgrx::{PgAtomic, PgLwLock, pg_shmem_init};
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
+
+thread_local! {
+    /// Set when this backend writes HTAP delta rows in the current transaction.
+    static DELTA_WRITE_IN_XACT: Cell<bool> = const { Cell::new(false) };
+}
 
 // ─── Encode cache types (v0.22.0: 4-way set-associative) ───────────────────────
 
@@ -320,11 +326,39 @@ pub fn poke_merge_worker() {
 
 /// Record that `n` rows were inserted into delta tables this batch.
 /// No-op when shmem is not initialised.
+///
+/// When the running total crosses `pg_ripple.latch_trigger_threshold`, wake
+/// the merge worker through its latch.  `poke_merge_worker` ignores calls
+/// from pg_ripple background workers so a merge cycle cannot signal itself.
 pub fn record_delta_inserts(n: i64) {
     if !SHMEM_READY.load(Ordering::Acquire) || n <= 0 {
         return;
     }
-    TOTAL_DELTA_ROWS.get().fetch_add(n, Ordering::Relaxed);
+    let new_total = TOTAL_DELTA_ROWS.get().fetch_add(n, Ordering::Relaxed) + n;
+    DELTA_WRITE_IN_XACT.with(|flag| flag.set(true));
+    let threshold = crate::LATCH_TRIGGER_THRESHOLD.get() as i64;
+    if new_total >= threshold {
+        poke_merge_worker();
+    }
+}
+
+/// True when this backend wrote delta rows in the current transaction.
+///
+/// Cleared by the caller after a commit or abort poke decision.
+pub fn take_delta_write_flag() -> bool {
+    DELTA_WRITE_IN_XACT.with(|flag| flag.replace(false))
+}
+
+/// Record `n` newly written delta rows for predicate `p_id`.
+///
+/// Sets the delta bloom bit and updates `TOTAL_DELTA_ROWS`.  Used by bulk,
+/// COPY, promotion, and SPARQL ADD paths that write `_delta` tables.
+pub fn note_delta_write(p_id: i64, n: i64) {
+    if n <= 0 {
+        return;
+    }
+    record_delta_inserts(n);
+    set_predicate_delta_bit(p_id);
 }
 
 /// Record that `n` rows were deleted from delta tables.

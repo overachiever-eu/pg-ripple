@@ -499,7 +499,10 @@ fn run_merge_cycle_for_worker_cached(
     n_workers: u32,
     pred_cache: &mut PredicateCache,
 ) -> bool {
-    // Refresh cache if needed (inside SPI transaction).
+    // Reload every cycle so a predicate promoted by a bulk load is visible
+    // immediately.  The previous 60s TTL left newly promoted VP tables
+    // unmerged until the cache expired.
+    pred_cache.invalidate();
     // Returns None when the extension is not installed yet — skip silently
     // without error or backoff (issue #76, Bug 3).
     let cached_ids = match pred_cache.get_or_refresh() {
@@ -585,9 +588,16 @@ fn run_merge_cycle_for_worker_inner(
     pred_ids_all: Vec<i64>,
 ) -> bool {
     // Check whether any deltas need merging.
+    // TOTAL_DELTA_ROWS can read 0 while delta tables still hold rows: a bulk
+    // load may have promoted vp_rare into delta, or the counter may have been
+    // reset at postmaster start.  Recount before skipping so real backlog is
+    // merged even when the shared counter is stale.
     if crate::shmem::delta_is_empty() {
-        // Nothing to merge.
-        return false;
+        crate::worker_cycle::reconcile_delta_counter();
+        if crate::shmem::delta_is_empty() {
+            // Nothing to merge.
+            return false;
+        }
     }
 
     // v0.58.0: Citus merge fence — when Citus sharding is enabled and a fence
